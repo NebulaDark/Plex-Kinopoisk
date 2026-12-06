@@ -144,6 +144,8 @@ def handler(app):
                 if path==duplicate or path.startswith(duplicate+'/'):
                     path='/providers/'+kind+path[len(duplicate):]
                     break
+            if path.startswith('/providers/') and not app.store.provider_ip_allowed(self.client_address[0]):
+                return self.send(403,{'error':'ip_not_allowed'})
             if path=='/health' and self.command in {'GET','HEAD'}:
                 return self.send(200,{'ok':True,'version':__version__})
             if path in {'/','/app.js','/style.css'} and self.command in {'GET','HEAD'}:

@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ DEFAULTS = {
     'content_rating': 'age', 'collections': True, 'load_staff': True,
     'load_images': True, 'load_similar': True, 'cache_hours': 24,
     'requests_per_second': 2, 'search_pages': 3, 'match_threshold': 85,
-    'proxy_url': '',
+    'proxy_url': '', 'provider_ip_allowlist': '',
 }
 SECRETS = {'kp_key', 'tmdb_key', 'fanart_key', 'omdb_key', 'proxy_url'}
 TLS_CERT_LIMIT = 256 * 1024
@@ -32,6 +33,29 @@ ENUMS = {'language': {'ru','en'}, 'rating_source': {'kp','imdb','tmdb','rt'},
 RANGES = {'poster_limit': (1,30), 'trailer_limit': (0,30), 'cache_hours': (1,720),
           'requests_per_second': (0.2,10), 'search_pages': (1,10), 'match_threshold': (50,100)}
 
+MAX_PROVIDER_IP_NETWORKS = 64
+MAX_PROVIDER_IP_ALLOWLIST_LENGTH = 4096
+
+
+def normalize_provider_ip_allowlist(value):
+    if not isinstance(value, str) or len(value) > MAX_PROVIDER_IP_ALLOWLIST_LENGTH:
+        raise ValueError('invalid_provider_ip_allowlist')
+    entries = [part.strip() for part in re.split(r'[\s,]+', value) if part.strip()]
+    if len(entries) > MAX_PROVIDER_IP_NETWORKS:
+        raise ValueError('invalid_provider_ip_allowlist')
+    networks = []
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            raise ValueError('invalid_provider_ip_allowlist') from None
+        canonical = str(network)
+        if canonical not in networks:
+            networks.append(canonical)
+    return '\n'.join(networks)
+
+
+
 class Store:
     def __init__(self, directory):
         self.directory = Path(directory)
@@ -41,7 +65,17 @@ class Store:
         self.tls_path = self.directory / 'tls.json'
         self.settings = copy.deepcopy(DEFAULTS)
         if self.path.exists():
-            self.settings.update(json.loads(self.path.read_text()))
+            loaded = json.loads(self.path.read_text())
+            if not isinstance(loaded, dict):
+                raise RuntimeError('invalid_saved_settings')
+            if 'provider_ip_allowlist' in loaded:
+                try:
+                    loaded['provider_ip_allowlist'] = normalize_provider_ip_allowlist(
+                        loaded['provider_ip_allowlist']
+                    )
+                except ValueError:
+                    raise RuntimeError('invalid_saved_provider_ip_allowlist') from None
+            self.settings.update(loaded)
         token_path = self.directory / 'admin-token'
         if not token_path.exists():
             self.atomic(token_path, secrets.token_urlsafe(32))
@@ -86,6 +120,8 @@ class Store:
                     if not isinstance(v,str) or len(v)>2048: raise ValueError('invalid_'+k)
                     # Blank means keep; explicit null is not accepted. UI uses clear endpoint.
                     if not v: continue
+                elif k=='provider_ip_allowlist':
+                    v=normalize_provider_ip_allowlist(v)
                 elif k in ENUMS:
                     if v not in ENUMS[k]: raise ValueError('invalid_'+k)
                 elif k in RANGES:
@@ -167,6 +203,19 @@ class Store:
         return hashlib.sha256(
             (certificate + '\0' + private_key).encode('utf-8')
         ).hexdigest()
+
+    def provider_ip_allowed(self, client_ip):
+        value = self.get().get('provider_ip_allowlist', '')
+        if not value:
+            return True
+        try:
+            address = ipaddress.ip_address(client_ip)
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+                address = address.ipv4_mapped
+            networks = [ipaddress.ip_network(entry) for entry in value.splitlines()]
+        except ValueError:
+            return False
+        return any(address.version == network.version and address in network for network in networks)
 
     def cached(self, key):
         with self.lock:
