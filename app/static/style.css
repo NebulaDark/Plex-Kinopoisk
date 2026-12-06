@@ -10,3 +10,5 @@ main{width:calc(100% - 255px);max-width:none}
 .logrow:last-child{border-bottom:0}.logrow .method,.logrow .status{color:var(--gold)}.logrow .path{overflow-wrap:anywhere}.logrow.error .status{color:#ffaaa2}
 @media(max-width:1000px){main{width:calc(100% - 210px)}}
 @media(max-width:650px){main{width:100%}.logrow{grid-template-columns:1fr 55px}.logrow .method{display:none}.logrow .path{grid-column:1/-1}}
+
+textarea{display:block;width:100%;min-width:0;background:#111619;border:1px solid #3b454c;color:var(--text);border-radius:6px;padding:12px 13px;font:12px/1.5 ui-monospace,Consolas,monospace;resize:vertical;margin:8px 0 18px;white-space:pre;tab-size:2}textarea:focus{outline:2px solid var(--gold);outline-offset:2px}.tls-warning{border-left:3px solid var(--gold);padding:10px 13px;background:rgba(235,187,97,.07);max-width:none!important}

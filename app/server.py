@@ -37,7 +37,7 @@ class Application:
         self.store=Store(directory);self.sources=Sources(self.store)
         self.providers={kind:Provider(self.store,self.sources,kind) for kind in ['movies','shows']}
         self.sessions={};self.auth_lock=threading.Lock();self.failures={}
-        self.started=time.time();self.tls_enabled=False
+        self.started=time.time();self.tls_enabled=False;self.tls_source='none';self.tls_fingerprint=None
 
     def login(self,token,ip):
         with self.auth_lock:
@@ -108,9 +108,9 @@ def handler(app):
             except Exception:logging.exception('request_log_failed')
             if self.command!='HEAD':self.wfile.write(data)
 
-        def body(self):
+        def body(self,max_size=65536):
             n=number(self.headers.get('Content-Length'))
-            if n is None or not 0<n<=65536:raise ValueError('invalid_body_size')
+            if n is None or not 0<n<=max_size:raise ValueError('invalid_body_size')
             if self.headers.get_content_type()!='application/json':raise ValueError('json_required')
             try:value=json.loads(self.rfile.read(n))
             except (ValueError,UnicodeDecodeError):raise ValueError('invalid_json') from None
@@ -144,6 +144,8 @@ def handler(app):
                 if path==duplicate or path.startswith(duplicate+'/'):
                     path='/providers/'+kind+path[len(duplicate):]
                     break
+            if path.startswith('/providers/') and not app.store.provider_ip_allowed(self.client_address[0]):
+                return self.send(403,{'error':'ip_not_allowed'})
             if path=='/health' and self.command in {'GET','HEAD'}:
                 return self.send(200,{'ok':True,'version':__version__})
             if path in {'/','/app.js','/style.css'} and self.command in {'GET','HEAD'}:
@@ -166,12 +168,24 @@ def handler(app):
                 if path=='/api/settings':
                     if self.command=='POST':app.store.update(self.body())
                     return self.send(200,app.store.public())
+                if path=='/api/tls' and self.command=='POST':
+                    data=self.body(400*1024)
+                    app.store.save_tls(data.get('certificate'),data.get('private_key'))
+                    app.store.event('service','tls_config_saved')
+                    return self.send(200,{'ok':True,'tls_configured':True,'restart_required':True})
+                if path=='/api/clear-tls' and self.command=='POST':
+                    app.store.clear_tls()
+                    app.store.event('service','tls_config_cleared')
+                    return self.send(200,{'ok':True,'tls_configured':False,'restart_required':True})
                 if path=='/api/clear-secret' and self.command=='POST':
                     app.store.clear_secret(self.body().get('name'));return self.send(200,app.store.public())
                 if path=='/api/status':
                     return self.send(200,{'version':__version__,'uptime':int(time.time()-app.started),
                         'configured':bool(app.store.get()['kp_key']),**app.store.diagnostics(),
-                        'tls':app.tls_enabled,
+                        'tls':app.tls_enabled,'tls_configured':app.tls_enabled or app.store.tls_configured(),
+                        'tls_stored':app.store.tls_configured(),
+                        'tls_source':app.tls_source,
+                        'tls_restart_required':(app.tls_source=='panel' and not app.store.tls_configured()) or (app.store.tls_configured() and (app.tls_source!='panel' or app.tls_fingerprint!=app.store.tls_fingerprint())),
                         'providers':{'movies':'/providers/movies','shows':'/providers/shows'}})
                 if path=='/api/logs' and self.command=='GET':
                     limit=number(query.get('limit','100'))
@@ -237,10 +251,23 @@ def main():
     httpd=BoundedThreadingHTTPServer((os.getenv('HOST','0.0.0.0'),int(os.getenv('PORT','8765'))),handler(app),workers)
     cert=os.getenv('TLS_CERT_FILE','').strip();key=os.getenv('TLS_KEY_FILE','').strip()
     if bool(cert)!=bool(key):raise RuntimeError('TLS_CERT_FILE and TLS_KEY_FILE must be configured together')
-    if cert:
-        context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version=ssl.TLSVersion.TLSv1_2
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version=ssl.TLSVersion.TLSv1_2
+    if app.store.tls_configured():
+        certificate,private_key=app.store.tls_material()
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='plex-kinopois-tls-') as temp_dir:
+            cert_path=Path(temp_dir)/'fullchain.pem';key_path=Path(temp_dir)/'privkey.pem'
+            Store.atomic(cert_path,certificate);Store.atomic(key_path,private_key)
+            context.load_cert_chain(str(cert_path),str(key_path))
+        app.tls_source='panel'
+        app.tls_fingerprint=app.store.tls_fingerprint()
+    elif cert:
         context.load_cert_chain(cert,key)
+        app.tls_source='environment'
+    else:
+        context=None
+    if context:
         httpd.socket=context.wrap_socket(httpd.socket,server_side=True)
         app.tls_enabled=True
     logging.info('Plex-Kinopoisk %s ready over %s; administrator token is in data/admin-token',
